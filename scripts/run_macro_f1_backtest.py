@@ -1,0 +1,198 @@
+"""Historical rolling backtest with the official sample->store->macro F1 aggregation.
+
+This script reads only Jan-Oct cleaned history. It never reads the embedded Nov-Dec
+answer or any holdout orders, so it is safe for model selection.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DAILY_PATH = ROOT / "outputs" / "cleaned_orders_daily.csv"
+TEMPLATE_PATH = ROOT / "TRAIN_01_10" / "submission.csv"
+COORD_PATH = ROOT / "TRAIN_01_10" / "opt.customers_coordinates.csv"
+REPORT_DIR = ROOT / "reports"
+
+
+def choose_k(repeat_skus: int, mode: str, fixed_k: int) -> int:
+    if mode == "fixed":
+        return fixed_k
+    if repeat_skus <= 1:
+        return 3
+    if repeat_skus <= 4:
+        return 5
+    if repeat_skus <= 10:
+        return 7
+    return 10
+
+
+def metric(actual: set[str], predicted: set[str]) -> tuple[int, float, float, float]:
+    hit = len(actual & predicted)
+    precision = hit / len(predicted) if predicted else 0.0
+    recall = hit / len(actual) if actual else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    return hit, precision, recall, f1
+
+
+def scale(values: pd.Series) -> pd.Series:
+    upper = float(values.quantile(0.99)) if len(values) else 1.0
+    return (values / max(upper, 1e-9)).clip(0, 1)
+
+
+def template_schedule(template: pd.DataFrame, target_start: pd.Timestamp, target_end: pd.Timestamp) -> pd.DataFrame:
+    """Map submission day-of-month patterns to a historical target month.
+
+    This uses only the submission key structure, not Nov-Dec answer labels.
+    """
+    template = template.copy()
+    template["day"] = pd.to_datetime(template["recommend_date"], format="%Y%m%d").dt.day
+    rows: list[tuple[str, pd.Timestamp]] = []
+    for customer, days in template.groupby("customer_id")["day"]:
+        for day in sorted(set(days)):
+            try:
+                date = target_start.replace(day=int(day))
+            except ValueError:
+                continue
+            if target_start <= date <= target_end:
+                rows.append((str(customer), date))
+    return pd.DataFrame(rows, columns=["customer_id", "date"])
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run leakage-safe rolling macro-F1 backtest on Jan-Oct history.")
+    parser.add_argument("--schedule", choices=["future_order_days", "template_pattern"], default="future_order_days")
+    parser.add_argument("--k-mode", choices=["dynamic", "fixed"], default="dynamic")
+    parser.add_argument("--fixed-k", type=int, default=5)
+    parser.add_argument("--decay-days", type=float, default=30.0)
+    parser.add_argument("--cutoffs", default="2025-06-30,2025-07-31,2025-08-31,2025-09-30")
+    parser.add_argument("--prefix", default="macro_backtest")
+    args = parser.parse_args()
+
+    started = time.perf_counter()
+    print(f"[1/5] loading cleaned history: {DAILY_PATH}", flush=True)
+
+    REPORT_DIR.mkdir(exist_ok=True)
+    daily = pd.read_csv(
+        DAILY_PATH,
+        usecols=["order_date", "customer_id", "material_code", "amount"],
+        dtype={"order_date": "string", "customer_id": "string", "material_code": "string", "amount": "float32"},
+        encoding="utf-8-sig",
+    )
+    daily["date"] = pd.to_datetime(daily.pop("order_date"), format="%Y-%m-%d")
+    coords = pd.read_csv(COORD_PATH, dtype={"customer_code": "string", "county_level": "string"})[["customer_code", "county_level"]].drop_duplicates("customer_code")
+    daily = daily.merge(coords.rename(columns={"customer_code": "customer_id"}), on="customer_id", how="left")
+    daily["county_level"] = daily["county_level"].fillna("<unknown>")
+    template = pd.read_csv(TEMPLATE_PATH, usecols=["customer_id", "recommend_date"], dtype="string")
+    cutoffs = pd.to_datetime([x.strip() for x in args.cutoffs.split(",") if x.strip()])
+    print(f"[2/5] loaded {len(daily):,} daily rows; cutoffs={len(cutoffs)}; schedule={args.schedule}", flush=True)
+
+    sample_rows: list[dict] = []
+    for cutoff_index, cutoff in enumerate(cutoffs, start=1):
+        cutoff_started = time.perf_counter()
+        print(f"[3/5] cutoff {cutoff_index}/{len(cutoffs)} {cutoff.date()} building history/schedule...", flush=True)
+        target_start = cutoff + pd.Timedelta(days=1)
+        target_end = cutoff + pd.offsets.MonthEnd(1)
+        hist = daily.loc[daily["date"] <= cutoff].copy()
+        future = daily.loc[(daily["date"] > cutoff) & (daily["date"] <= target_end)].copy()
+        if args.schedule == "future_order_days":
+            schedule = future[["customer_id", "date"]].drop_duplicates().sort_values(["customer_id", "date"])
+        else:
+            schedule = template_schedule(template, target_start, target_end)
+        if schedule.empty:
+            print(f"      cutoff {cutoff.date()} skipped: empty schedule", flush=True)
+            continue
+        print(f"      schedule rows={len(schedule):,}; historical rows={len(hist):,}; future rows={len(future):,}", flush=True)
+
+        actual_map = future.groupby(["customer_id", "date"])["material_code"].agg(lambda x: set(x)).to_dict()
+        pair = hist.groupby(["customer_id", "material_code"], as_index=False).agg(
+            last_date=("date", "max"), total_qty=("amount", "sum"), active_days=("date", "nunique")
+        )
+        pair["age_days"] = (cutoff - pair["last_date"]).dt.days
+        pair["base_score"] = pair["total_qty"] * np.exp(-pair["age_days"] / args.decay_days)
+        pair["pair_score"] = pair["base_score"]
+        pair["repeat_sku"] = pair["active_days"] >= 2
+        customer_history = {str(c): g for c, g in pair.groupby("customer_id", sort=False)}
+        customer_county = hist.groupby("customer_id")["county_level"].agg(lambda x: x.mode().iat[0] if not x.mode().empty else "<unknown>").to_dict()
+        global_scores = scale(hist.groupby("material_code")["amount"].sum())
+        group_scores = hist.groupby(["county_level", "material_code"])["amount"].sum().reset_index()
+        group_scores["score"] = group_scores.groupby("county_level")["amount"].transform(scale)
+
+        total_schedule = len(schedule)
+        progress_step = max(1, total_schedule // 20)
+        for row_index, row in enumerate(schedule.itertuples(index=False), start=1):
+            customer = str(row.customer_id)
+            date = pd.Timestamp(row.date)
+            history = customer_history.get(customer)
+            if history is None or history.empty:
+                ranked = global_scores.sort_values(ascending=False).index.tolist()
+                repeat_skus = 0
+            else:
+                county = str(customer_county.get(customer, "<unknown>"))
+                county_frame = group_scores.loc[group_scores["county_level"].eq(county)].set_index("material_code")["score"]
+                scores = history.set_index("material_code")["pair_score"].copy()
+                scores = scores / max(float(scores.max()), 1e-9)
+                scores = scores.add(0.08 * county_frame, fill_value=0.0)
+                scores = scores.add(0.10 * global_scores, fill_value=0.0)
+                ranked = scores.sort_values(ascending=False).index.tolist()
+                repeat_skus = int(history["repeat_sku"].sum())
+            k = choose_k(repeat_skus, args.k_mode, args.fixed_k)
+            predicted = set(map(str, ranked[:k]))
+            actual = set(map(str, actual_map.get((customer, date), set())))
+            hit, precision, recall, f1 = metric(actual, predicted)
+            sample_rows.append({
+                "cutoff": cutoff.strftime("%Y-%m-%d"), "target_month": target_end.strftime("%Y-%m"),
+                "customer_id": customer, "recommend_date": date.strftime("%Y-%m-%d"),
+                "repeat_skus": repeat_skus, "k": k, "actual_k": len(actual), "predicted_k": len(predicted),
+                "hit": hit, "precision": precision, "recall": recall, "f1": f1,
+            })
+            if row_index == 1 or row_index % progress_step == 0 or row_index == total_schedule:
+                pct = 100.0 * row_index / total_schedule
+                elapsed = time.perf_counter() - cutoff_started
+                rate = row_index / max(elapsed, 1e-9)
+                print(f"      progress {row_index:,}/{total_schedule:,} ({pct:5.1f}%), {rate:,.0f} samples/s", flush=True)
+
+        print(f"      cutoff {cutoff.date()} done in {time.perf_counter() - cutoff_started:.1f}s", flush=True)
+
+    samples = pd.DataFrame(sample_rows)
+    print(f"[4/5] aggregating {len(samples):,} sample metrics by store and cutoff...", flush=True)
+    if samples.empty:
+        raise RuntimeError("backtest produced no samples")
+    store = samples.groupby(["cutoff", "target_month", "customer_id"], as_index=False).agg(
+        sample_count=("f1", "size"), store_precision=("precision", "mean"), store_recall=("recall", "mean"), store_f1=("f1", "mean"),
+        mean_predicted_k=("predicted_k", "mean"), mean_actual_k=("actual_k", "mean"), zero_hit_rate=("hit", lambda x: float((x == 0).mean())),
+    )
+    summary = store.groupby(["cutoff", "target_month"], as_index=False).agg(
+        stores=("customer_id", "nunique"), samples=("sample_count", "sum"), macro_precision=("store_precision", "mean"),
+        macro_recall=("store_recall", "mean"), macro_f1=("store_f1", "mean"), mean_store_predicted_k=("mean_predicted_k", "mean"),
+        mean_store_actual_k=("mean_actual_k", "mean"), mean_store_zero_hit_rate=("zero_hit_rate", "mean"),
+    )
+    samples.to_csv(REPORT_DIR / f"{args.prefix}_samples.csv", index=False, encoding="utf-8-sig")
+    store.to_csv(REPORT_DIR / f"{args.prefix}_store.csv", index=False, encoding="utf-8-sig")
+    summary.to_csv(REPORT_DIR / f"{args.prefix}_summary.csv", index=False, encoding="utf-8-sig")
+    manifest = {
+        "data_boundary": "only outputs/cleaned_orders_daily.csv, whose dates end 2025-10-31",
+        "schedule": args.schedule,
+        "k_mode": args.k_mode, "fixed_k": args.fixed_k, "decay_days": args.decay_days,
+        "cutoffs": [x.strftime("%Y-%m-%d") for x in cutoffs],
+        "aggregation": "sample metrics -> customer/store mean -> macro mean across stores",
+        "caveat": "future_order_days is a positive-day replay; template_pattern uses only submission key day patterns and may include zero-order days",
+        "outputs": {"samples": f"reports/{args.prefix}_samples.csv", "store": f"reports/{args.prefix}_store.csv", "summary": f"reports/{args.prefix}_summary.csv"},
+    }
+    (REPORT_DIR / f"{args.prefix}_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"[5/5] reports written with prefix '{args.prefix}' in {time.perf_counter() - started:.1f}s", flush=True)
+    print(summary.to_string(index=False))
+    print(json.dumps(manifest, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
