@@ -76,6 +76,51 @@ def append_global_fallback(ranked: list[str], global_ranked: list[str]) -> list[
     return ranked + [sku for sku in global_ranked if sku not in seen]
 
 
+def date_aware_rank(
+    base_scores: pd.Series,
+    history: pd.DataFrame,
+    target_date: pd.Timestamp,
+    top_n: int,
+    customer_active_days: int,
+    customer_weekend_days: int,
+    cycle_weight: float,
+    weekday_weight: float,
+    weekend_weight: float,
+) -> list[str]:
+    """Apply date-specific cycle and weekday preferences to an already leakage-safe base score."""
+    # Context is zero for non-history SKUs. Therefore, the exact Top-N must lie
+    # in the original base Top-N or in the customer's historical SKU set; this
+    # avoids sorting the full county/global catalogue for every target date.
+    candidate_index = base_scores.nlargest(top_n).index.union(history.index)
+    candidate_base_scores = base_scores.reindex(candidate_index).fillna(0.0)
+    target_age = (target_date - history["last_date"]).dt.days.to_numpy(dtype=float)
+    intervals = history["avg_interval_days"].to_numpy(dtype=float)
+    cycle_signal = np.zeros(len(history), dtype=float)
+    valid_cycle = (intervals > 0) & (target_age > 0)
+    if valid_cycle.any():
+        nearest_multiple = np.maximum(np.rint(target_age[valid_cycle] / intervals[valid_cycle]), 1.0)
+        cycle_error = np.abs(target_age[valid_cycle] - nearest_multiple * intervals[valid_cycle])
+        cycle_signal[valid_cycle] = np.exp(-cycle_error / np.maximum(intervals[valid_cycle], 7.0))
+
+    active_days = history["active_days"].to_numpy(dtype=float)
+    weekday_count = history[f"weekday_{target_date.dayofweek}_days"].to_numpy(dtype=float)
+    weekday_share = (weekday_count + 1.0) / (active_days + 7.0)
+    weekday_signal = np.clip((weekday_share - 1.0 / 7.0) * 7.0 / 6.0, 0.0, 1.0)
+
+    weekend_signal = np.zeros(len(history), dtype=float)
+    if target_date.dayofweek >= 5:
+        pair_weekend_share = (history["weekend_days"].to_numpy(dtype=float) + 2.0) / (active_days + 7.0)
+        customer_weekend_share = (customer_weekend_days + 2.0) / max(customer_active_days + 7.0, 1.0)
+        weekend_signal = np.clip(pair_weekend_share - customer_weekend_share, 0.0, 1.0)
+
+    context_scores = pd.Series(
+        cycle_weight * cycle_signal + weekday_weight * weekday_signal + weekend_weight * weekend_signal,
+        index=history.index,
+    )
+    scores = candidate_base_scores.add(context_scores, fill_value=0.0)
+    return scores.sort_values(ascending=False).index.astype(str).tolist()
+
+
 def template_schedule(template: pd.DataFrame, target_start: pd.Timestamp, target_end: pd.Timestamp) -> pd.DataFrame:
     """Map submission day-of-month patterns to a historical target month.
 
@@ -133,9 +178,17 @@ def main() -> int:
     parser.add_argument("--low-frequency-percentile", type=float, default=0.25, help="Per-cutoff historical active-day percentile defining low-frequency customers.")
     parser.add_argument("--low-frequency-personal-weight", type=float, default=1.0, help="Personal time-decay weight for low-frequency customers; group heat receives 1 minus this value.")
     parser.add_argument("--low-frequency-personal-weight-grid", default="", help="Comma-separated low-frequency personal weights to compare, e.g. 0.25,0.5,0.75,1.0. Requires --method time_decay.")
-    parser.add_argument("--cutoffs", default="2025-06-30,2025-07-31,2025-08-31,2025-09-30")
+    parser.add_argument("--time-context-mode", choices=["baseline", "cycle_weekday"], default="baseline")
+    parser.add_argument("--time-context-mode-grid", default="", help="Comma-separated date-aware ranking modes to compare: baseline,cycle_weekday. Requires --method time_decay.")
+    parser.add_argument("--cycle-weight", type=float, default=0.16, help="Cycle-match score weight in cycle_weekday mode.")
+    parser.add_argument("--weekday-weight", type=float, default=0.08, help="Customer-SKU weekday-affinity score weight in cycle_weekday mode.")
+    parser.add_argument("--weekend-weight", type=float, default=0.05, help="Customer-SKU weekend-preference score weight in cycle_weekday mode.")
+    parser.add_argument("--horizon-months", type=int, default=2, help="Number of complete future calendar months to replay after each cutoff.")
+    parser.add_argument("--cutoffs", default="2025-04-30,2025-05-31,2025-06-30,2025-07-31,2025-08-31")
     parser.add_argument("--prefix", default="macro_backtest")
     args = parser.parse_args()
+    if args.horizon_months < 1:
+        raise ValueError("--horizon-months must be positive")
 
     started = time.perf_counter()
     print(f"[1/5] loading cleaned history: {DAILY_PATH}", flush=True)
@@ -208,14 +261,26 @@ def main() -> int:
         low_frequency_personal_weights = [args.low_frequency_personal_weight]
     if any(not 0.0 <= value <= 1.0 for value in low_frequency_personal_weights):
         raise ValueError("--low-frequency-personal-weight must be between 0 and 1")
+    if args.time_context_mode_grid:
+        if args.method != "time_decay":
+            raise ValueError("--time-context-mode-grid requires --method time_decay")
+        valid_context_modes = {"baseline", "cycle_weekday"}
+        time_context_modes = list(dict.fromkeys(value.strip() for value in args.time_context_mode_grid.split(",") if value.strip()))
+        if not time_context_modes or any(value not in valid_context_modes for value in time_context_modes):
+            raise ValueError("--time-context-mode-grid values must be baseline or cycle_weekday")
+    else:
+        time_context_modes = [args.time_context_mode]
+    if any(value < 0 for value in (args.cycle_weight, args.weekday_weight, args.weekend_weight)):
+        raise ValueError("time-context weights must be non-negative")
     print(
-        f"[2/5] loaded {len(daily):,} daily rows; cutoffs={len(cutoffs)}; schedule={args.schedule}; "
+        f"[2/5] loaded {len(daily):,} daily rows; cutoffs={len(cutoffs)}; horizon_months={args.horizon_months}; schedule={args.schedule}; "
         f"methods={','.join(methods)}; fixed_k_grid={fixed_k_values if args.k_mode == 'fixed' else 'n/a'}; "
         f"basket_k_policies={basket_k_policies if args.k_mode == 'basket_dynamic' else 'n/a'}; "
         f"decay_days_grid={decay_days_values if args.method == 'time_decay' else 'n/a'}; "
         f"time_decay_strength={args.time_decay_strength if 'time_decay' in methods else 'n/a'}; "
         f"cold_start_strategies={cold_start_strategies if 'time_decay' in methods else 'n/a'}; "
-        f"low_frequency_personal_weights={low_frequency_personal_weights if 'time_decay' in methods else 'n/a'}",
+        f"low_frequency_personal_weights={low_frequency_personal_weights if 'time_decay' in methods else 'n/a'}; "
+        f"time_context_modes={time_context_modes if 'time_decay' in methods else 'n/a'}",
         flush=True,
     )
 
@@ -224,7 +289,7 @@ def main() -> int:
         cutoff_started = time.perf_counter()
         print(f"[3/5] cutoff {cutoff_index}/{len(cutoffs)} {cutoff.date()} building history/schedule...", flush=True)
         target_start = cutoff + pd.Timedelta(days=1)
-        target_end = cutoff + pd.offsets.MonthEnd(1)
+        target_end = cutoff + pd.offsets.MonthEnd(args.horizon_months)
         hist = daily.loc[daily["date"] <= cutoff].copy()
         future = daily.loc[(daily["date"] > cutoff) & (daily["date"] <= target_end)].copy()
         if args.schedule == "future_order_days":
@@ -240,6 +305,15 @@ def main() -> int:
         pair = hist.groupby(["customer_id", "material_code"], as_index=False).agg(
             last_date=("date", "max"), total_qty=("amount", "sum"), active_days=("date", "nunique")
         )
+        pair_dates = hist[["customer_id", "material_code", "date"]].drop_duplicates().sort_values(["customer_id", "material_code", "date"])
+        pair_dates["gap_days"] = pair_dates.groupby(["customer_id", "material_code"])["date"].diff().dt.days
+        pair_interval = pair_dates.groupby(["customer_id", "material_code"])["gap_days"].mean()
+        pair["avg_interval_days"] = pair.set_index(["customer_id", "material_code"]).index.map(pair_interval).fillna(0.0)
+        pair_weekday = hist.assign(_weekday=hist["date"].dt.dayofweek).groupby(["customer_id", "material_code", "_weekday"])["date"].nunique().unstack(fill_value=0)
+        pair_weekday = pair_weekday.reindex(columns=range(7), fill_value=0).rename(columns=lambda day: f"weekday_{day}_days").reset_index()
+        pair = pair.merge(pair_weekday, on=["customer_id", "material_code"], how="left")
+        pair_weekend = hist.loc[hist["date"].dt.dayofweek.ge(5)].groupby(["customer_id", "material_code"])["date"].nunique()
+        pair["weekend_days"] = pair.set_index(["customer_id", "material_code"]).index.map(pair_weekend).fillna(0.0)
         pair["age_days"] = (cutoff - pair["last_date"]).dt.days
         pair["repeat_sku"] = pair["active_days"] >= 2
         customer_history = {str(c): g for c, g in pair.groupby("customer_id", sort=False)}
@@ -258,6 +332,7 @@ def main() -> int:
         # Ranking is invariant within a cutoff, so compute it once per customer instead of once per customer-date.
         schedule_customers = schedule["customer_id"].astype(str).unique()
         customer_active_days = hist.groupby("customer_id")["date"].nunique().to_dict()
+        customer_weekend_days = hist.loc[hist["date"].dt.dayofweek.ge(5)].groupby("customer_id")["date"].nunique().to_dict()
         observed_active_days = pd.Series([customer_active_days.get(customer) for customer in schedule_customers if customer in customer_history], dtype="float64")
         low_frequency_threshold = float(observed_active_days.quantile(args.low_frequency_percentile)) if not observed_active_days.empty else 0.0
         print(f"      low-frequency threshold={low_frequency_threshold:.2f} active days (p{args.low_frequency_percentile:g})", flush=True)
@@ -267,6 +342,8 @@ def main() -> int:
         low_frequency_flags: dict[str, bool] = {}
         basket_segments: dict[str, str] = {}
         cold_rankings: dict[str, dict[str, list[str]]] = {strategy: {} for strategy in cold_start_strategies}
+        base_score_maps: dict[tuple[str, float, float], pd.Series] = {}
+        context_history: dict[str, pd.DataFrame] = {}
         for customer in schedule_customers:
             history = customer_history.get(customer)
             if history is None or history.empty:
@@ -301,6 +378,7 @@ def main() -> int:
             )
             repeat_sku_counts[customer] = int(history["repeat_sku"].sum())
             history_scores = history.set_index("material_code")
+            context_history[customer] = history_scores
             if "last_order" in methods:
                 ranked = history.sort_values(
                     ["last_date", "total_qty", "material_code"], ascending=[False, False, True]
@@ -331,6 +409,7 @@ def main() -> int:
                             base_scores.mul(personal_weight).add(group_scores.mul(1.0 - personal_weight), fill_value=0.0)
                             if low_frequency_flags[customer] else base_scores
                         )
+                        base_score_maps[(customer, decay_days, personal_weight)] = scores
                         rankings["time_decay"][(customer, decay_days, personal_weight)] = scores.sort_values(ascending=False).index.astype(str).tolist()
 
         total_schedule = len(schedule)
@@ -338,6 +417,8 @@ def main() -> int:
         for row_index, row in enumerate(schedule.itertuples(index=False), start=1):
             customer = str(row.customer_id)
             date = pd.Timestamp(row.date)
+            horizon_days = int((date - cutoff).days)
+            horizon_bucket = "1-31" if horizon_days <= 31 else "32-62"
             repeat_skus = repeat_sku_counts[customer]
             if args.k_mode == "fixed":
                 k_policy_values = [(pd.NA, k) for k in fixed_k_values]
@@ -354,26 +435,43 @@ def main() -> int:
                         for cold_start_strategy in strategy_values:
                             weight_values = low_frequency_personal_weights if method == "time_decay" else [np.nan]
                             for personal_weight in weight_values:
-                                if method == "time_decay" and cold_start_flags[customer]:
-                                    ranked = cold_rankings[str(cold_start_strategy)][customer]
-                                else:
-                                    ranked = rankings[method][(customer, decay_days, personal_weight)] if method == "time_decay" else rankings[method][customer]
-                                predicted = set(ranked[:k])
-                                hit, precision, recall, f1 = metric(actual, predicted)
-                                sample_rows.append({
-                                    "cutoff": cutoff.strftime("%Y-%m-%d"), "target_month": target_end.strftime("%Y-%m"), "method": method,
-                                    "k_mode": args.k_mode, "fixed_k": k if args.k_mode == "fixed" else pd.NA, "decay_days": decay_days,
-                                    "time_decay_strength": args.time_decay_strength if method == "time_decay" else pd.NA,
-                                    "cold_start_strategy": cold_start_strategy, "low_frequency_personal_weight": personal_weight,
-                                    "low_frequency_threshold": low_frequency_threshold,
-                                    "customer_id": customer, "recommend_date": date.strftime("%Y-%m-%d"),
-                                    "is_cold_start": cold_start_flags[customer], "is_low_frequency": low_frequency_flags[customer], "repeat_skus": repeat_skus,
-                                    "basket_k_policy": basket_k_policy, "basket_segment": basket_segments[customer],
-                                    "basket_history_days": int(basket_history_days_by_customer.get(customer, 0)),
-                                    "basket_median_size": float(basket_median_by_customer.get(customer, 0.0)),
-                                    "k": k, "actual_k": len(actual), "predicted_k": len(predicted),
-                                    "hit": hit, "precision": precision, "recall": recall, "f1": f1,
-                                })
+                                context_modes = time_context_modes if method == "time_decay" else ["baseline"]
+                                for time_context_mode in context_modes:
+                                    if method == "time_decay" and cold_start_flags[customer]:
+                                        # No individual history exists, so date-aware signals cannot be calculated.
+                                        ranked = cold_rankings[str(cold_start_strategy)][customer]
+                                    elif method == "time_decay" and time_context_mode == "cycle_weekday":
+                                        ranked = date_aware_rank(
+                                            base_score_maps[(customer, decay_days, personal_weight)],
+                                            context_history[customer],
+                                            target_date=date,
+                                            top_n=k,
+                                            customer_active_days=int(customer_active_days.get(customer, 0)),
+                                            customer_weekend_days=int(customer_weekend_days.get(customer, 0)),
+                                            cycle_weight=args.cycle_weight,
+                                            weekday_weight=args.weekday_weight,
+                                            weekend_weight=args.weekend_weight,
+                                        )
+                                    else:
+                                        ranked = rankings[method][(customer, decay_days, personal_weight)] if method == "time_decay" else rankings[method][customer]
+                                    predicted = set(ranked[:k])
+                                    hit, precision, recall, f1 = metric(actual, predicted)
+                                    sample_rows.append({
+                                        "cutoff": cutoff.strftime("%Y-%m-%d"), "target_month": target_end.strftime("%Y-%m"), "method": method,
+                                        "k_mode": args.k_mode, "fixed_k": k if args.k_mode == "fixed" else pd.NA, "decay_days": decay_days,
+                                        "time_decay_strength": args.time_decay_strength if method == "time_decay" else pd.NA,
+                                        "time_context_mode": time_context_mode,
+                                        "cold_start_strategy": cold_start_strategy, "low_frequency_personal_weight": personal_weight,
+                                        "low_frequency_threshold": low_frequency_threshold,
+                                        "customer_id": customer, "recommend_date": date.strftime("%Y-%m-%d"),
+                                        "horizon_days": horizon_days, "horizon_bucket": horizon_bucket,
+                                        "is_cold_start": cold_start_flags[customer], "is_low_frequency": low_frequency_flags[customer], "repeat_skus": repeat_skus,
+                                        "basket_k_policy": basket_k_policy, "basket_segment": basket_segments[customer],
+                                        "basket_history_days": int(basket_history_days_by_customer.get(customer, 0)),
+                                        "basket_median_size": float(basket_median_by_customer.get(customer, 0.0)),
+                                        "k": k, "actual_k": len(actual), "predicted_k": len(predicted),
+                                        "hit": hit, "precision": precision, "recall": recall, "f1": f1,
+                                    })
             if row_index == 1 or row_index % progress_step == 0 or row_index == total_schedule:
                 pct = 100.0 * row_index / total_schedule
                 elapsed = time.perf_counter() - cutoff_started
@@ -387,7 +485,7 @@ def main() -> int:
     if samples.empty:
         raise RuntimeError("backtest produced no samples")
     store = samples.groupby(
-        ["cutoff", "target_month", "method", "k_mode", "fixed_k", "basket_k_policy", "decay_days", "time_decay_strength", "cold_start_strategy", "low_frequency_personal_weight", "low_frequency_threshold", "customer_id"],
+        ["cutoff", "target_month", "method", "k_mode", "fixed_k", "basket_k_policy", "decay_days", "time_decay_strength", "time_context_mode", "cold_start_strategy", "low_frequency_personal_weight", "low_frequency_threshold", "customer_id"],
         as_index=False,
         dropna=False,
     ).agg(
@@ -395,7 +493,7 @@ def main() -> int:
         mean_predicted_k=("predicted_k", "mean"), mean_actual_k=("actual_k", "mean"), zero_hit_rate=("hit", lambda x: float((x == 0).mean())),
     )
     summary = store.groupby(
-        ["cutoff", "target_month", "method", "k_mode", "fixed_k", "basket_k_policy", "decay_days", "time_decay_strength", "cold_start_strategy", "low_frequency_personal_weight", "low_frequency_threshold"],
+        ["cutoff", "target_month", "method", "k_mode", "fixed_k", "basket_k_policy", "decay_days", "time_decay_strength", "time_context_mode", "cold_start_strategy", "low_frequency_personal_weight", "low_frequency_threshold"],
         as_index=False,
         dropna=False,
     ).agg(
@@ -403,9 +501,82 @@ def main() -> int:
         macro_recall=("store_recall", "mean"), macro_f1=("store_f1", "mean"), mean_store_predicted_k=("mean_predicted_k", "mean"),
         mean_store_actual_k=("mean_actual_k", "mean"), mean_store_zero_hit_rate=("zero_hit_rate", "mean"),
     )
+    # One directly comparable score across all historical replay months: first average
+    # all eligible recommendation dates within each store, then macro-average stores.
+    rolling_store = samples.groupby(
+        ["method", "k_mode", "fixed_k", "basket_k_policy", "decay_days", "time_decay_strength", "time_context_mode", "cold_start_strategy", "low_frequency_personal_weight", "customer_id"],
+        as_index=False,
+        dropna=False,
+    ).agg(
+        sample_count=("f1", "size"), store_precision=("precision", "mean"), store_recall=("recall", "mean"), store_f1=("f1", "mean"),
+        mean_predicted_k=("predicted_k", "mean"), mean_actual_k=("actual_k", "mean"), zero_hit_rate=("hit", lambda x: float((x == 0).mean())),
+    )
+    rolling_summary = rolling_store.groupby(
+        ["method", "k_mode", "fixed_k", "basket_k_policy", "decay_days", "time_decay_strength", "time_context_mode", "cold_start_strategy", "low_frequency_personal_weight"],
+        as_index=False,
+        dropna=False,
+    ).agg(
+        stores=("customer_id", "nunique"), samples=("sample_count", "sum"), macro_precision=("store_precision", "mean"),
+        macro_recall=("store_recall", "mean"), macro_f1=("store_f1", "mean"), mean_store_predicted_k=("mean_predicted_k", "mean"),
+        mean_store_actual_k=("mean_actual_k", "mean"), mean_store_zero_hit_rate=("zero_hit_rate", "mean"),
+    )
+    # For overlapping rolling windows, compare models by the equally weighted
+    # macro-F1 of each cutoff instead of pooling samples from duplicated months.
+    cutoff_mean_summary = summary.groupby(
+        ["method", "k_mode", "fixed_k", "basket_k_policy", "decay_days", "time_decay_strength", "time_context_mode", "cold_start_strategy", "low_frequency_personal_weight"],
+        as_index=False,
+        dropna=False,
+    ).agg(
+        cutoffs=("cutoff", "nunique"), mean_macro_precision=("macro_precision", "mean"), mean_macro_recall=("macro_recall", "mean"),
+        mean_macro_f1=("macro_f1", "mean"), std_macro_f1=("macro_f1", "std"), min_macro_f1=("macro_f1", "min"), max_macro_f1=("macro_f1", "max"),
+        mean_store_zero_hit_rate=("mean_store_zero_hit_rate", "mean"),
+    )
+    horizon_store = samples.groupby(
+        ["cutoff", "target_month", "horizon_bucket", "method", "k_mode", "fixed_k", "basket_k_policy", "decay_days", "time_decay_strength", "time_context_mode", "cold_start_strategy", "low_frequency_personal_weight", "low_frequency_threshold", "customer_id"],
+        as_index=False,
+        dropna=False,
+    ).agg(
+        sample_count=("f1", "size"), store_precision=("precision", "mean"), store_recall=("recall", "mean"), store_f1=("f1", "mean"),
+        mean_predicted_k=("predicted_k", "mean"), mean_actual_k=("actual_k", "mean"), zero_hit_rate=("hit", lambda x: float((x == 0).mean())),
+    )
+    horizon_summary = horizon_store.groupby(
+        ["cutoff", "target_month", "horizon_bucket", "method", "k_mode", "fixed_k", "basket_k_policy", "decay_days", "time_decay_strength", "time_context_mode", "cold_start_strategy", "low_frequency_personal_weight", "low_frequency_threshold"],
+        as_index=False,
+        dropna=False,
+    ).agg(
+        stores=("customer_id", "nunique"), samples=("sample_count", "sum"), macro_precision=("store_precision", "mean"),
+        macro_recall=("store_recall", "mean"), macro_f1=("store_f1", "mean"), mean_store_predicted_k=("mean_predicted_k", "mean"),
+        mean_store_actual_k=("mean_actual_k", "mean"), mean_store_zero_hit_rate=("zero_hit_rate", "mean"),
+    )
+    rolling_horizon_store = samples.groupby(
+        ["horizon_bucket", "method", "k_mode", "fixed_k", "basket_k_policy", "decay_days", "time_decay_strength", "time_context_mode", "cold_start_strategy", "low_frequency_personal_weight", "customer_id"],
+        as_index=False,
+        dropna=False,
+    ).agg(
+        sample_count=("f1", "size"), store_precision=("precision", "mean"), store_recall=("recall", "mean"), store_f1=("f1", "mean"),
+        mean_predicted_k=("predicted_k", "mean"), mean_actual_k=("actual_k", "mean"), zero_hit_rate=("hit", lambda x: float((x == 0).mean())),
+    )
+    rolling_horizon_summary = rolling_horizon_store.groupby(
+        ["horizon_bucket", "method", "k_mode", "fixed_k", "basket_k_policy", "decay_days", "time_decay_strength", "time_context_mode", "cold_start_strategy", "low_frequency_personal_weight"],
+        as_index=False,
+        dropna=False,
+    ).agg(
+        stores=("customer_id", "nunique"), samples=("sample_count", "sum"), macro_precision=("store_precision", "mean"),
+        macro_recall=("store_recall", "mean"), macro_f1=("store_f1", "mean"), mean_store_predicted_k=("mean_predicted_k", "mean"),
+        mean_store_actual_k=("mean_actual_k", "mean"), mean_store_zero_hit_rate=("zero_hit_rate", "mean"),
+    )
+    cutoff_mean_horizon_summary = horizon_summary.groupby(
+        ["horizon_bucket", "method", "k_mode", "fixed_k", "basket_k_policy", "decay_days", "time_decay_strength", "time_context_mode", "cold_start_strategy", "low_frequency_personal_weight"],
+        as_index=False,
+        dropna=False,
+    ).agg(
+        cutoffs=("cutoff", "nunique"), mean_macro_precision=("macro_precision", "mean"), mean_macro_recall=("macro_recall", "mean"),
+        mean_macro_f1=("macro_f1", "mean"), std_macro_f1=("macro_f1", "std"), min_macro_f1=("macro_f1", "min"), max_macro_f1=("macro_f1", "max"),
+        mean_store_zero_hit_rate=("mean_store_zero_hit_rate", "mean"),
+    )
     cold_samples = samples.loc[samples["is_cold_start"]].copy()
     cold_start_store = cold_samples.groupby(
-        ["cutoff", "target_month", "method", "k_mode", "fixed_k", "basket_k_policy", "decay_days", "time_decay_strength", "cold_start_strategy", "low_frequency_personal_weight", "low_frequency_threshold", "customer_id"],
+        ["cutoff", "target_month", "method", "k_mode", "fixed_k", "basket_k_policy", "decay_days", "time_decay_strength", "time_context_mode", "cold_start_strategy", "low_frequency_personal_weight", "low_frequency_threshold", "customer_id"],
         as_index=False,
         dropna=False,
     ).agg(
@@ -413,7 +584,7 @@ def main() -> int:
         mean_predicted_k=("predicted_k", "mean"), mean_actual_k=("actual_k", "mean"), zero_hit_rate=("hit", lambda x: float((x == 0).mean())),
     )
     cold_start_summary = cold_start_store.groupby(
-        ["cutoff", "target_month", "method", "k_mode", "fixed_k", "basket_k_policy", "decay_days", "time_decay_strength", "cold_start_strategy", "low_frequency_personal_weight", "low_frequency_threshold"],
+        ["cutoff", "target_month", "method", "k_mode", "fixed_k", "basket_k_policy", "decay_days", "time_decay_strength", "time_context_mode", "cold_start_strategy", "low_frequency_personal_weight", "low_frequency_threshold"],
         as_index=False,
         dropna=False,
     ).agg(
@@ -424,7 +595,7 @@ def main() -> int:
     )
     low_frequency_samples = samples.loc[samples["is_low_frequency"]].copy()
     low_frequency_store = low_frequency_samples.groupby(
-        ["cutoff", "target_month", "method", "k_mode", "fixed_k", "basket_k_policy", "decay_days", "time_decay_strength", "cold_start_strategy", "low_frequency_personal_weight", "low_frequency_threshold", "customer_id"],
+        ["cutoff", "target_month", "method", "k_mode", "fixed_k", "basket_k_policy", "decay_days", "time_decay_strength", "time_context_mode", "cold_start_strategy", "low_frequency_personal_weight", "low_frequency_threshold", "customer_id"],
         as_index=False,
         dropna=False,
     ).agg(
@@ -432,7 +603,7 @@ def main() -> int:
         mean_predicted_k=("predicted_k", "mean"), mean_actual_k=("actual_k", "mean"), zero_hit_rate=("hit", lambda x: float((x == 0).mean())),
     )
     low_frequency_summary = low_frequency_store.groupby(
-        ["cutoff", "target_month", "method", "k_mode", "fixed_k", "basket_k_policy", "decay_days", "time_decay_strength", "cold_start_strategy", "low_frequency_personal_weight", "low_frequency_threshold"],
+        ["cutoff", "target_month", "method", "k_mode", "fixed_k", "basket_k_policy", "decay_days", "time_decay_strength", "time_context_mode", "cold_start_strategy", "low_frequency_personal_weight", "low_frequency_threshold"],
         as_index=False,
         dropna=False,
     ).agg(
@@ -444,6 +615,11 @@ def main() -> int:
     samples.to_csv(REPORT_DIR / f"{args.prefix}_samples.csv", index=False, encoding="utf-8-sig")
     store.to_csv(REPORT_DIR / f"{args.prefix}_store.csv", index=False, encoding="utf-8-sig")
     summary.to_csv(REPORT_DIR / f"{args.prefix}_summary.csv", index=False, encoding="utf-8-sig")
+    rolling_summary.to_csv(REPORT_DIR / f"{args.prefix}_rolling_summary.csv", index=False, encoding="utf-8-sig")
+    cutoff_mean_summary.to_csv(REPORT_DIR / f"{args.prefix}_cutoff_mean_summary.csv", index=False, encoding="utf-8-sig")
+    horizon_summary.to_csv(REPORT_DIR / f"{args.prefix}_horizon_summary.csv", index=False, encoding="utf-8-sig")
+    rolling_horizon_summary.to_csv(REPORT_DIR / f"{args.prefix}_rolling_horizon_summary.csv", index=False, encoding="utf-8-sig")
+    cutoff_mean_horizon_summary.to_csv(REPORT_DIR / f"{args.prefix}_cutoff_mean_horizon_summary.csv", index=False, encoding="utf-8-sig")
     cold_start_store.to_csv(REPORT_DIR / f"{args.prefix}_cold_start_store.csv", index=False, encoding="utf-8-sig")
     cold_start_summary.to_csv(REPORT_DIR / f"{args.prefix}_cold_start_summary.csv", index=False, encoding="utf-8-sig")
     low_frequency_store.to_csv(REPORT_DIR / f"{args.prefix}_low_frequency_store.csv", index=False, encoding="utf-8-sig")
@@ -451,6 +627,7 @@ def main() -> int:
     manifest = {
         "data_boundary": "only outputs/cleaned_orders_daily.csv, whose dates end 2025-10-31",
         "schedule": args.schedule,
+        "horizon_months": args.horizon_months,
         "methods": methods,
         "k_mode": args.k_mode, "fixed_k": args.fixed_k, "fixed_k_grid": fixed_k_values if args.k_mode == "fixed" else None,
         "basket_k_policies": basket_k_policies if args.k_mode == "basket_dynamic" else None,
@@ -458,6 +635,12 @@ def main() -> int:
         "basket_min_history_days": args.basket_min_history_days,
         "decay_days": args.decay_days, "decay_days_grid": decay_days_values if args.method == "time_decay" else None,
         "time_decay_strength": args.time_decay_strength if "time_decay" in methods else None,
+        "time_context_modes": time_context_modes if "time_decay" in methods else None,
+        "time_context_weights": {
+            "cycle": args.cycle_weight,
+            "weekday": args.weekday_weight,
+            "weekend": args.weekend_weight,
+        } if "time_decay" in methods else None,
         "cold_start_strategies": cold_start_strategies if "time_decay" in methods else None,
         "cold_start_recent_days": args.cold_start_recent_days,
         "cold_start_county_weight": args.cold_start_county_weight,
@@ -468,13 +651,27 @@ def main() -> int:
         "caveat": "future_order_days is a positive-day replay: it evaluates SKU ranking only on dates with actual orders, not the separate task of predicting order dates.",
         "outputs": {
             "samples": f"reports/{args.prefix}_samples.csv", "store": f"reports/{args.prefix}_store.csv", "summary": f"reports/{args.prefix}_summary.csv",
+            "rolling_summary": f"reports/{args.prefix}_rolling_summary.csv",
+            "cutoff_mean_summary": f"reports/{args.prefix}_cutoff_mean_summary.csv",
+            "horizon_summary": f"reports/{args.prefix}_horizon_summary.csv",
+            "rolling_horizon_summary": f"reports/{args.prefix}_rolling_horizon_summary.csv",
+            "cutoff_mean_horizon_summary": f"reports/{args.prefix}_cutoff_mean_horizon_summary.csv",
             "cold_start_store": f"reports/{args.prefix}_cold_start_store.csv", "cold_start_summary": f"reports/{args.prefix}_cold_start_summary.csv",
             "low_frequency_store": f"reports/{args.prefix}_low_frequency_store.csv", "low_frequency_summary": f"reports/{args.prefix}_low_frequency_summary.csv",
         },
     }
     (REPORT_DIR / f"{args.prefix}_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"[5/5] reports written with prefix '{args.prefix}' in {time.perf_counter() - started:.1f}s", flush=True)
+    print("\nPer-cutoff summary:")
     print(summary.to_string(index=False))
+    print("\nAll-cutoff rolling summary (primary comparison):")
+    print(rolling_summary.to_string(index=False))
+    print("\nEqual-cutoff mean summary (primary comparison when windows overlap):")
+    print(cutoff_mean_summary.to_string(index=False))
+    print("\nAll-cutoff rolling horizon breakdown:")
+    print(rolling_horizon_summary.to_string(index=False))
+    print("\nEqual-cutoff mean horizon breakdown:")
+    print(cutoff_mean_horizon_summary.to_string(index=False))
     print(json.dumps(manifest, ensure_ascii=False, indent=2))
     return 0
 
