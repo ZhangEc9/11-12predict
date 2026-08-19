@@ -16,21 +16,10 @@ OUTPUT_DIR = ROOT / "outputs"
 REPORT_DIR = ROOT / "reports"
 AS_OF = pd.Timestamp("2025-10-31")
 DECAY_DAYS = 30.0
-DYNAMIC_K = True
-K_NO_HISTORY = 1
-K_THRESHOLDS = (1, 4, 10)
-K_VALUES = (3, 5, 7, 10)
-MAX_TOP_N = max(K_VALUES)
-
-
-def choose_recommendation_count(repeat_sku_count: int) -> int:
-    if repeat_sku_count <= K_THRESHOLDS[0]:
-        return K_VALUES[0]
-    if repeat_sku_count <= K_THRESHOLDS[1]:
-        return K_VALUES[1]
-    if repeat_sku_count <= K_THRESHOLDS[2]:
-        return K_VALUES[2]
-    return K_VALUES[3]
+FIXED_K = 8
+COLD_START_COUNTY_WEIGHT = 0.5
+# Keep one extra candidate so the confidence report can retain its score-margin diagnostic.
+RANKED_TOP_N = FIXED_K + 1
 
 
 def _scale(values: np.ndarray) -> np.ndarray:
@@ -51,6 +40,7 @@ def main() -> int:
     sku_codes = sku["material_code"].astype(str).to_numpy()
     sku_index = {code: idx for idx, code in enumerate(sku_codes)}
     global_score = _scale(sku["sku_total_qty"].to_numpy(dtype=float))
+    recent_global_score = _scale(sku["sku_qty_28d"].to_numpy(dtype=float))
     growth_raw = sku["sku_qty_28d"].to_numpy(dtype=float) / np.maximum(sku["sku_qty_56d"].to_numpy(dtype=float) - sku["sku_qty_28d"].to_numpy(dtype=float), 1.0)
     growth_score = _scale(np.clip(growth_raw, 0, np.quantile(growth_raw, 0.99)))
     mandatory = pd.to_numeric(sku["is_mandatory"], errors="coerce").fillna(0).to_numpy(dtype=float)
@@ -92,12 +82,20 @@ def main() -> int:
     for customer_value, target in zip(template["customer_id"], template["_date"]):
         customer = str(customer_value)
         days_ahead = max((target - AS_OF).days, 0)
-        scores = 0.10 * global_score + 0.04 * mandatory + 0.01 * is_new
-        scores = scores.astype(np.float64, copy=True)
-        scores += 0.08 * county_scores.get(str(county_by_customer.get(customer, "<unknown>")), np.zeros(len(sku_codes)))
         history = histories.get(customer)
+        is_cold_start = history is None or not len(history[0])
+        county_score = county_scores.get(str(county_by_customer.get(customer, "<unknown>")), np.zeros(len(sku_codes)))
+        if is_cold_start:
+            # Match the rolling-backtest winner: county cumulative heat plus recent global heat.
+            # The tiny total-global term is only a deterministic fallback when both inputs are zero.
+            scores = COLD_START_COUNTY_WEIGHT * county_score + (1.0 - COLD_START_COUNTY_WEIGHT) * recent_global_score
+            scores = scores.astype(np.float64, copy=True) + 1e-9 * global_score
+        else:
+            scores = 0.10 * global_score + 0.04 * mandatory + 0.01 * is_new
+            scores = scores.astype(np.float64, copy=True)
+            scores += 0.08 * county_score
         active_history = 0
-        if history is not None and len(history[0]):
+        if not is_cold_start:
             idx, qty, recency, active_days, interval, returned = history
             target_age = recency + days_ahead
             repeat_signal = qty * np.exp(-target_age / DECAY_DAYS)
@@ -119,28 +117,34 @@ def main() -> int:
             if target.day >= 15:
                 scores += 0.03 * global_score
 
-        order = np.argsort(-scores, kind="stable")[:MAX_TOP_N]
-        recommendation_count = choose_recommendation_count(active_history) if DYNAMIC_K and history is not None and len(history[0]) else (K_NO_HISTORY if DYNAMIC_K else MAX_TOP_N)
+        order = np.argsort(-scores, kind="stable")[:RANKED_TOP_N]
+        recommendation_count = FIXED_K
         selected_order = order[:recommendation_count]
         recommendations = "|".join(sku_codes[selected_order])
         recommendation_rows.append(recommendations)
         margin = float(scores[selected_order[-1]] - scores[order[recommendation_count]]) if len(order) > recommendation_count else 0.0
         confidence = float(np.clip(0.30 + 0.10 * min(np.log1p(active_history), 4) + 0.30 * min(max(margin, 0), 0.5) - (0.06 if days_ahead > 40 else 0), 0.20, 0.85))
         level = "high" if confidence >= 0.62 else "medium" if confidence >= 0.43 else "low"
-        confidence_rows.append((customer, target.strftime("%Y%m%d"), confidence, level, active_history, recommendation_count, margin))
+        confidence_rows.append((customer, target.strftime("%Y%m%d"), confidence, level, is_cold_start, active_history, recommendation_count, margin))
 
     output = template[["customer_id", "recommend_date"]].copy()
     output["recommendations"] = recommendation_rows
     if len(output) != len(template) or not output[["customer_id", "recommend_date"]].equals(template[["customer_id", "recommend_date"]]):
         raise ValueError("submission key order changed")
     output.to_csv(OUTPUT_DIR / "submission.csv", index=False, encoding="utf-8-sig")
-    confidence = pd.DataFrame(confidence_rows, columns=["customer_id", "recommend_date", "confidence", "confidence_level", "repeat_sku_count", "recommendation_count", "selected_margin"])
+    confidence = pd.DataFrame(confidence_rows, columns=["customer_id", "recommend_date", "confidence", "confidence_level", "is_cold_start", "repeat_sku_count", "recommendation_count", "selected_margin"])
     confidence.to_csv(OUTPUT_DIR / "prediction_confidence.csv", index=False, encoding="utf-8-sig")
     report = {
         "method": "time-decay customer repeat ranking with county/global fallback and restrained event adjustments",
-        "as_of": AS_OF.strftime("%Y-%m-%d"), "dynamic_k": DYNAMIC_K, "decay_days": DECAY_DAYS,
-        "k_no_history": K_NO_HISTORY, "k_thresholds": K_THRESHOLDS, "k_values": K_VALUES,
+        "as_of": AS_OF.strftime("%Y-%m-%d"), "fixed_k": FIXED_K, "decay_days": DECAY_DAYS,
+        "cold_start_fallback": {
+            "strategy": "county_recent_global",
+            "county_all_time_weight": COLD_START_COUNTY_WEIGHT,
+            "recent_global_days": 28,
+            "recent_global_weight": 1.0 - COLD_START_COUNTY_WEIGHT,
+        },
         "rows": len(output), "customers": int(output["customer_id"].nunique()),
+        "cold_start_rows": int(confidence["is_cold_start"].sum()),
         "months": output["recommend_date"].str[:6].value_counts().sort_index().to_dict(),
         "confidence_distribution": confidence["confidence_level"].value_counts().to_dict(),
         "recommendation_count_distribution": confidence["recommendation_count"].value_counts().sort_index().to_dict(),
