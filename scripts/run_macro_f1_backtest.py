@@ -86,6 +86,12 @@ def main() -> int:
         default="",
         help="Comma-separated time-decay windows to evaluate in one run, e.g. 14,21,30,45,60. Requires --method time_decay.",
     )
+    parser.add_argument(
+        "--time-decay-strength",
+        choices=["total_qty", "log_purchase_days"],
+        default="total_qty",
+        help="Customer-SKU preference strength before recency decay. log_purchase_days uses log(1 + distinct purchase days), not quantity.",
+    )
     parser.add_argument("--cutoffs", default="2025-06-30,2025-07-31,2025-08-31,2025-09-30")
     parser.add_argument("--prefix", default="macro_backtest")
     args = parser.parse_args()
@@ -128,7 +134,8 @@ def main() -> int:
     print(
         f"[2/5] loaded {len(daily):,} daily rows; cutoffs={len(cutoffs)}; schedule={args.schedule}; "
         f"methods={','.join(methods)}; fixed_k_grid={fixed_k_values if args.k_mode == 'fixed' else 'n/a'}; "
-        f"decay_days_grid={decay_days_values if args.method == 'time_decay' else 'n/a'}",
+        f"decay_days_grid={decay_days_values if args.method == 'time_decay' else 'n/a'}; "
+        f"time_decay_strength={args.time_decay_strength if 'time_decay' in methods else 'n/a'}",
         flush=True,
     )
 
@@ -194,7 +201,11 @@ def main() -> int:
                 county = str(customer_county.get(customer, "<unknown>"))
                 county_frame = county_score_maps.get(county, pd.Series(dtype=float))
                 for decay_days in decay_days_values:
-                    scores = history_scores["total_qty"] * np.exp(-history_scores["age_days"] / decay_days)
+                    if args.time_decay_strength == "log_purchase_days":
+                        strength = np.log1p(history_scores["active_days"])
+                    else:
+                        strength = history_scores["total_qty"]
+                    scores = strength * np.exp(-history_scores["age_days"] / decay_days)
                     scores = scores / max(float(scores.max()), 1e-9)
                     scores = scores.add(0.08 * county_frame, fill_value=0.0)
                     scores = scores.add(0.10 * global_scores, fill_value=0.0)
@@ -218,6 +229,7 @@ def main() -> int:
                         sample_rows.append({
                             "cutoff": cutoff.strftime("%Y-%m-%d"), "target_month": target_end.strftime("%Y-%m"), "method": method,
                             "k_mode": args.k_mode, "fixed_k": k if args.k_mode == "fixed" else pd.NA, "decay_days": decay_days,
+                            "time_decay_strength": args.time_decay_strength if method == "time_decay" else pd.NA,
                             "customer_id": customer, "recommend_date": date.strftime("%Y-%m-%d"),
                             "repeat_skus": repeat_skus, "k": k, "actual_k": len(actual), "predicted_k": len(predicted),
                             "hit": hit, "precision": precision, "recall": recall, "f1": f1,
@@ -234,11 +246,19 @@ def main() -> int:
     print(f"[4/5] aggregating {len(samples):,} sample metrics by store and cutoff...", flush=True)
     if samples.empty:
         raise RuntimeError("backtest produced no samples")
-    store = samples.groupby(["cutoff", "target_month", "method", "k_mode", "fixed_k", "decay_days", "customer_id"], as_index=False, dropna=False).agg(
+    store = samples.groupby(
+        ["cutoff", "target_month", "method", "k_mode", "fixed_k", "decay_days", "time_decay_strength", "customer_id"],
+        as_index=False,
+        dropna=False,
+    ).agg(
         sample_count=("f1", "size"), store_precision=("precision", "mean"), store_recall=("recall", "mean"), store_f1=("f1", "mean"),
         mean_predicted_k=("predicted_k", "mean"), mean_actual_k=("actual_k", "mean"), zero_hit_rate=("hit", lambda x: float((x == 0).mean())),
     )
-    summary = store.groupby(["cutoff", "target_month", "method", "k_mode", "fixed_k", "decay_days"], as_index=False, dropna=False).agg(
+    summary = store.groupby(
+        ["cutoff", "target_month", "method", "k_mode", "fixed_k", "decay_days", "time_decay_strength"],
+        as_index=False,
+        dropna=False,
+    ).agg(
         stores=("customer_id", "nunique"), samples=("sample_count", "sum"), macro_precision=("store_precision", "mean"),
         macro_recall=("store_recall", "mean"), macro_f1=("store_f1", "mean"), mean_store_predicted_k=("mean_predicted_k", "mean"),
         mean_store_actual_k=("mean_actual_k", "mean"), mean_store_zero_hit_rate=("zero_hit_rate", "mean"),
@@ -252,6 +272,7 @@ def main() -> int:
         "methods": methods,
         "k_mode": args.k_mode, "fixed_k": args.fixed_k, "fixed_k_grid": fixed_k_values if args.k_mode == "fixed" else None,
         "decay_days": args.decay_days, "decay_days_grid": decay_days_values if args.method == "time_decay" else None,
+        "time_decay_strength": args.time_decay_strength if "time_decay" in methods else None,
         "cutoffs": [x.strftime("%Y-%m-%d") for x in cutoffs],
         "aggregation": "sample metrics -> customer/store mean -> macro mean across stores",
         "caveat": "future_order_days is a positive-day replay: it evaluates SKU ranking only on dates with actual orders, not the separate task of predicting order dates.",
