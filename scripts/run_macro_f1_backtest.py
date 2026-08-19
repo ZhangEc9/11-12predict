@@ -48,6 +48,12 @@ def scale(values: pd.Series) -> pd.Series:
     return (values / max(upper, 1e-9)).clip(0, 1)
 
 
+def append_global_fallback(ranked: list[str], global_ranked: list[str]) -> list[str]:
+    """Preserve the baseline's own ranking, then ensure enough SKUs for the requested K."""
+    seen = set(ranked)
+    return ranked + [sku for sku in global_ranked if sku not in seen]
+
+
 def template_schedule(template: pd.DataFrame, target_start: pd.Timestamp, target_end: pd.Timestamp) -> pd.DataFrame:
     """Map submission day-of-month patterns to a historical target month.
 
@@ -70,6 +76,7 @@ def template_schedule(template: pd.DataFrame, target_start: pd.Timestamp, target
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run leakage-safe rolling macro-F1 backtest on Jan-Oct history.")
     parser.add_argument("--schedule", choices=["future_order_days", "template_pattern"], default="future_order_days")
+    parser.add_argument("--method", choices=["last_order", "history_top", "time_decay", "all"], default="all")
     parser.add_argument("--k-mode", choices=["dynamic", "fixed"], default="dynamic")
     parser.add_argument("--fixed-k", type=int, default=5)
     parser.add_argument("--decay-days", type=float, default=30.0)
@@ -93,7 +100,8 @@ def main() -> int:
     daily["county_level"] = daily["county_level"].fillna("<unknown>")
     template = pd.read_csv(TEMPLATE_PATH, usecols=["customer_id", "recommend_date"], dtype="string")
     cutoffs = pd.to_datetime([x.strip() for x in args.cutoffs.split(",") if x.strip()])
-    print(f"[2/5] loaded {len(daily):,} daily rows; cutoffs={len(cutoffs)}; schedule={args.schedule}", flush=True)
+    methods = ["last_order", "history_top", "time_decay"] if args.method == "all" else [args.method]
+    print(f"[2/5] loaded {len(daily):,} daily rows; cutoffs={len(cutoffs)}; schedule={args.schedule}; methods={','.join(methods)}", flush=True)
 
     sample_rows: list[dict] = []
     for cutoff_index, cutoff in enumerate(cutoffs, start=1):
@@ -123,37 +131,60 @@ def main() -> int:
         customer_history = {str(c): g for c, g in pair.groupby("customer_id", sort=False)}
         customer_county = hist.groupby("customer_id")["county_level"].agg(lambda x: x.mode().iat[0] if not x.mode().empty else "<unknown>").to_dict()
         global_scores = scale(hist.groupby("material_code")["amount"].sum())
+        global_ranked = global_scores.sort_values(ascending=False).index.astype(str).tolist()
         group_scores = hist.groupby(["county_level", "material_code"])["amount"].sum().reset_index()
         group_scores["score"] = group_scores.groupby("county_level")["amount"].transform(scale)
+        county_score_maps = {str(county): frame.set_index("material_code")["score"] for county, frame in group_scores.groupby("county_level", sort=False)}
+
+        # Ranking is invariant within a cutoff, so compute it once per customer instead of once per customer-date.
+        schedule_customers = schedule["customer_id"].astype(str).unique()
+        rankings: dict[str, dict[str, list[str]]] = {method: {} for method in methods}
+        repeat_sku_counts: dict[str, int] = {}
+        for customer in schedule_customers:
+            history = customer_history.get(customer)
+            if history is None or history.empty:
+                repeat_sku_counts[customer] = 0
+                for method in methods:
+                    rankings[method][customer] = global_ranked
+                continue
+            repeat_sku_counts[customer] = int(history["repeat_sku"].sum())
+            history_scores = history.set_index("material_code")
+            if "last_order" in methods:
+                ranked = history.sort_values(
+                    ["last_date", "total_qty", "material_code"], ascending=[False, False, True]
+                )["material_code"].astype(str).tolist()
+                rankings["last_order"][customer] = append_global_fallback(ranked, global_ranked)
+            if "history_top" in methods:
+                ranked = history.sort_values(
+                    ["total_qty", "last_date", "material_code"], ascending=[False, False, True]
+                )["material_code"].astype(str).tolist()
+                rankings["history_top"][customer] = append_global_fallback(ranked, global_ranked)
+            if "time_decay" in methods:
+                county = str(customer_county.get(customer, "<unknown>"))
+                county_frame = county_score_maps.get(county, pd.Series(dtype=float))
+                scores = history_scores["pair_score"].copy()
+                scores = scores / max(float(scores.max()), 1e-9)
+                scores = scores.add(0.08 * county_frame, fill_value=0.0)
+                scores = scores.add(0.10 * global_scores, fill_value=0.0)
+                rankings["time_decay"][customer] = scores.sort_values(ascending=False).index.astype(str).tolist()
 
         total_schedule = len(schedule)
         progress_step = max(1, total_schedule // 20)
         for row_index, row in enumerate(schedule.itertuples(index=False), start=1):
             customer = str(row.customer_id)
             date = pd.Timestamp(row.date)
-            history = customer_history.get(customer)
-            if history is None or history.empty:
-                ranked = global_scores.sort_values(ascending=False).index.tolist()
-                repeat_skus = 0
-            else:
-                county = str(customer_county.get(customer, "<unknown>"))
-                county_frame = group_scores.loc[group_scores["county_level"].eq(county)].set_index("material_code")["score"]
-                scores = history.set_index("material_code")["pair_score"].copy()
-                scores = scores / max(float(scores.max()), 1e-9)
-                scores = scores.add(0.08 * county_frame, fill_value=0.0)
-                scores = scores.add(0.10 * global_scores, fill_value=0.0)
-                ranked = scores.sort_values(ascending=False).index.tolist()
-                repeat_skus = int(history["repeat_sku"].sum())
+            repeat_skus = repeat_sku_counts[customer]
             k = choose_k(repeat_skus, args.k_mode, args.fixed_k)
-            predicted = set(map(str, ranked[:k]))
             actual = set(map(str, actual_map.get((customer, date), set())))
-            hit, precision, recall, f1 = metric(actual, predicted)
-            sample_rows.append({
-                "cutoff": cutoff.strftime("%Y-%m-%d"), "target_month": target_end.strftime("%Y-%m"),
-                "customer_id": customer, "recommend_date": date.strftime("%Y-%m-%d"),
-                "repeat_skus": repeat_skus, "k": k, "actual_k": len(actual), "predicted_k": len(predicted),
-                "hit": hit, "precision": precision, "recall": recall, "f1": f1,
-            })
+            for method in methods:
+                predicted = set(rankings[method][customer][:k])
+                hit, precision, recall, f1 = metric(actual, predicted)
+                sample_rows.append({
+                    "cutoff": cutoff.strftime("%Y-%m-%d"), "target_month": target_end.strftime("%Y-%m"), "method": method,
+                    "customer_id": customer, "recommend_date": date.strftime("%Y-%m-%d"),
+                    "repeat_skus": repeat_skus, "k": k, "actual_k": len(actual), "predicted_k": len(predicted),
+                    "hit": hit, "precision": precision, "recall": recall, "f1": f1,
+                })
             if row_index == 1 or row_index % progress_step == 0 or row_index == total_schedule:
                 pct = 100.0 * row_index / total_schedule
                 elapsed = time.perf_counter() - cutoff_started
@@ -166,11 +197,11 @@ def main() -> int:
     print(f"[4/5] aggregating {len(samples):,} sample metrics by store and cutoff...", flush=True)
     if samples.empty:
         raise RuntimeError("backtest produced no samples")
-    store = samples.groupby(["cutoff", "target_month", "customer_id"], as_index=False).agg(
+    store = samples.groupby(["cutoff", "target_month", "method", "customer_id"], as_index=False).agg(
         sample_count=("f1", "size"), store_precision=("precision", "mean"), store_recall=("recall", "mean"), store_f1=("f1", "mean"),
         mean_predicted_k=("predicted_k", "mean"), mean_actual_k=("actual_k", "mean"), zero_hit_rate=("hit", lambda x: float((x == 0).mean())),
     )
-    summary = store.groupby(["cutoff", "target_month"], as_index=False).agg(
+    summary = store.groupby(["cutoff", "target_month", "method"], as_index=False).agg(
         stores=("customer_id", "nunique"), samples=("sample_count", "sum"), macro_precision=("store_precision", "mean"),
         macro_recall=("store_recall", "mean"), macro_f1=("store_f1", "mean"), mean_store_predicted_k=("mean_predicted_k", "mean"),
         mean_store_actual_k=("mean_actual_k", "mean"), mean_store_zero_hit_rate=("zero_hit_rate", "mean"),
@@ -181,10 +212,11 @@ def main() -> int:
     manifest = {
         "data_boundary": "only outputs/cleaned_orders_daily.csv, whose dates end 2025-10-31",
         "schedule": args.schedule,
+        "methods": methods,
         "k_mode": args.k_mode, "fixed_k": args.fixed_k, "decay_days": args.decay_days,
         "cutoffs": [x.strftime("%Y-%m-%d") for x in cutoffs],
         "aggregation": "sample metrics -> customer/store mean -> macro mean across stores",
-        "caveat": "future_order_days is a positive-day replay; template_pattern uses only submission key day patterns and may include zero-order days",
+        "caveat": "future_order_days is a positive-day replay: it evaluates SKU ranking only on dates with actual orders, not the separate task of predicting order dates.",
         "outputs": {"samples": f"reports/{args.prefix}_samples.csv", "store": f"reports/{args.prefix}_store.csv", "summary": f"reports/{args.prefix}_summary.csv"},
     }
     (REPORT_DIR / f"{args.prefix}_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
