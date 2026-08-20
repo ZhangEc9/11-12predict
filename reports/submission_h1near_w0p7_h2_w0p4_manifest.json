@@ -1,0 +1,25 @@
+{
+  "status": "final candidate: frozen November H1 + experimental December LightGBM/rule rank blend weight 0.4",
+  "sources": {
+    "november": "practice2\\outputs\\submission_november_h1_near_lgbm_rule_heavy_rule_w0p7.csv",
+    "december": "practice2\\outputs\\submission_december_lgbm_rule_rank_experimental_w0p4.csv"
+  },
+  "output": "outputs\\submission_h1near_w0p7_h2_w0p4.csv",
+  "rows": 162237,
+  "customers": 65105,
+  "month_rows": {
+    "202511": 90262,
+    "202512": 71975
+  },
+  "recommendation_count_by_month": {
+    "202511": {
+      "5": 1840,
+      "8": 88422
+    },
+    "202512": {
+      "5": 4215,
+      "8": 67760
+    }
+  },
+  "validation": "template key coverage, no duplicate keys, 5 or 8 SKUs by each month model's cold-start policy"
+}
