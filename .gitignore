@@ -1,0 +1,27 @@
+# Local IDE and Python caches
+.idea/
+__pycache__/
+*.py[cod]
+
+# Full raw/local experiment data. The public reproducibility bundle is kept
+# separately in reproducibility_data/.
+TRAIN_01_10/orders.csv
+TRAIN_01_10/*.zip
+practice2/
+research_archive/
+
+# Generated experiment artifacts (the locked files under final_submission_model
+# are explicitly unignored below).
+outputs/*
+reports/*
+final_submission_model/outputs/*
+final_submission_model/models/*
+final_submission_model/monthly_predictions/*
+
+!outputs/.gitkeep
+!final_submission_model/outputs/submission_final.csv
+!final_submission_model/models/lgbm_near_horizon_20251031.txt
+!final_submission_model/models/lgbm_far_horizon_20251031.txt
+!final_submission_model/monthly_predictions/submission_november_rule_w0p7_lgbm.csv
+!final_submission_model/monthly_predictions/submission_december_far_rule_w0p4_lgbm.csv
+

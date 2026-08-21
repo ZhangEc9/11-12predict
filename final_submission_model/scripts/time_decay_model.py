@@ -8,12 +8,16 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+try:
+    from data_paths import COUNTY_PATH, ORDERS_PATH
+except ImportError:  # package import from a notebook or verification script
+    from .data_paths import COUNTY_PATH, ORDERS_PATH
+
 
 ROOT = Path(__file__).resolve().parents[1]
 # ``practice2`` keeps its own code and experiment outputs but shares the
 # immutable training input with the parent project in this workspace.
 DATA_ROOT = ROOT if (ROOT / "TRAIN_01_10").is_dir() else ROOT.parent
-TRAIN_DIR = DATA_ROOT / "TRAIN_01_10"
 FIXED_K = 8
 FALLBACK_POOL = 24
 VALID_STATUSES = {"已完成", "报账完毕"}
@@ -53,7 +57,7 @@ def load_daily_orders() -> pd.DataFrame:
     """Read raw valid orders and aggregate them to customer-SKU-day."""
     parts: list[pd.DataFrame] = []
     columns = ["order_date", "customer_id", "material_code", "amount", "order_stat"]
-    for chunk in pd.read_csv(TRAIN_DIR / "orders.csv", usecols=columns, dtype="string", chunksize=250_000):
+    for chunk in pd.read_csv(ORDERS_PATH, usecols=columns, dtype="string", chunksize=250_000):
         dates = pd.to_datetime(chunk["order_date"], format="%Y%m%d", errors="coerce")
         amount = pd.to_numeric(chunk["amount"], errors="coerce")
         valid = dates.notna() & chunk["order_stat"].isin(VALID_STATUSES) & amount.gt(0)
@@ -73,7 +77,7 @@ def load_daily_orders() -> pd.DataFrame:
 
 
 def load_customer_counties() -> dict[str, str]:
-    coords = pd.read_csv(TRAIN_DIR / "opt.customers_coordinates.csv", dtype={"customer_code": "string", "county_level": "string"})
+    coords = pd.read_csv(COUNTY_PATH, dtype={"customer_code": "string", "county_level": "string"})
     coords = coords.drop_duplicates("customer_code").set_index("customer_code")["county_level"]
     return {str(customer): str(county) if pd.notna(county) else "<unknown>" for customer, county in coords.items()}
 

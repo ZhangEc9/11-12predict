@@ -16,7 +16,7 @@
 在项目根目录执行：
 
 ```powershell
-& "D:\Anaconda\python.exe" .\final_submission_model\assemble_submission.py
+python .\final_submission_model\assemble_submission.py
 ```
 
 该命令只校验并按官方模板排序合并两个月的锁定 CSV，不会重新训练模型。运行后会覆盖本目录的 `outputs/submission_final.csv`，这是该目录中唯一设计为提交的文件。
@@ -37,7 +37,23 @@ final_submission_model/
 
 完整的训练窗口、规则输入、LightGBM 特征与已保存模型的特征重要性见 `MODEL_TRAINING_AND_FEATURES.md`。
 
+## GitHub 复现
+
+仓库同时保存了锁定的两个月预测 CSV、两棵 LightGBM 文本模型和一份最小
+原数据包。快速复现最终提交文件：
+
+```powershell
+python .\reproduce_frozen.py
+```
+
+该命令会校验锁定文件并重新合并出
+`final_submission_model/outputs/submission_final.csv`。如果要从订单重新训练，
+先运行 `python .\scripts\clean_orders.py`，再按本 README 中的近端/远端脚本执行；
+训练会明显慢于快速复现路径。
+
 重新训练时，`scripts/run_h1_lgbm_near_horizon.py` 对应 11 月；12 月的 0.4 融合由 `scripts/run_strict_lgbm_rule_blend.py` 和 `scripts/generate_experimental_lgbm_rule_blends.py` 组成。它们读取项目根目录的 `TRAIN_01_10/`，且近端脚本还使用已生成的 `outputs/returns_orders.csv`。
+
+快速筛选 12 月远端 LGBM 新特征时，运行 `scripts/run_h2_lgbm_feature_screen.py`。它只回测 `2025-08-31 → 2025-10`，冻结现有远端规则，比较当前 `R0×0.4 + L0×0.6`、L1 单独和 `R0+L1` 权重网格；不会生成或替换最终 12 月提交文件。
 
 ## 已知限制
 

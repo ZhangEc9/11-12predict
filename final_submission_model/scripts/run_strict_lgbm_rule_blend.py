@@ -30,11 +30,12 @@ from train_lgbm_ranker import (
     parse_dates,
     predict_groups,
 )
+from data_paths import SUBMISSION_TEMPLATE_PATH
 
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT_DIR = ROOT / "outputs"
-TEMPLATE_PATH = ROOT.parent / "TRAIN_01_10" / "submission.csv"
+TEMPLATE_PATH = SUBMISSION_TEMPLATE_PATH
 FORECAST_CUTOFF = pd.Timestamp("2025-10-31")
 DEFAULT_SOURCES = "2025-04-30,2025-05-31,2025-06-30,2025-07-31,2025-08-31"
 DEFAULT_VALID = "2025-07-31,2025-08-31"

@@ -11,7 +11,8 @@ import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
-INPUT = ROOT / "TRAIN_01_10" / "orders.csv"
+REPRO_ORDERS = ROOT / "reproducibility_data" / "orders_minimal.csv.gz"
+INPUT = REPRO_ORDERS if REPRO_ORDERS.is_file() else ROOT / "TRAIN_01_10" / "orders.csv"
 OUTPUT_DIR = ROOT / "outputs"
 REPORT_DIR = ROOT / "reports"
 CHUNK_SIZE = 200_000

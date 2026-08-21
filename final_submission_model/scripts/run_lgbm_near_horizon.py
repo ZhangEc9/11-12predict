@@ -19,6 +19,10 @@ import numpy as np
 import pandas as pd
 
 from time_decay_model import load_customer_counties, load_daily_orders, macro_f1
+try:
+    from data_paths import SKU_DETAIL_PATH as DATA_SKU_DETAIL_PATH, SUBMISSION_TEMPLATE_PATH
+except ImportError:
+    from .data_paths import SKU_DETAIL_PATH as DATA_SKU_DETAIL_PATH, SUBMISSION_TEMPLATE_PATH
 from train_lgbm_ranker import (
     ASSOCIATION_POOL,
     K_COLD_START,
@@ -36,9 +40,9 @@ ROOT = Path(__file__).resolve().parents[1]
 PROJECT_ROOT = ROOT.parent
 OUTPUT_DIR = ROOT / "outputs"
 MODEL_DIR = OUTPUT_DIR / "models"
-TEMPLATE_PATH = PROJECT_ROOT / "TRAIN_01_10" / "submission.csv"
+TEMPLATE_PATH = SUBMISSION_TEMPLATE_PATH
 RETURNS_PATH = PROJECT_ROOT / "outputs" / "returns_orders.csv"
-SKU_DETAIL_PATH = PROJECT_ROOT / "TRAIN_01_10" / "opt.sku_detail.csv"
+SKU_DETAIL_PATH = DATA_SKU_DETAIL_PATH
 FORECAST_CUTOFF = pd.Timestamp("2025-10-31")
 # Earlier M->M+1 periods were materially less representative in prior
 # experiments.  Keep June only to provide a second completed label window for

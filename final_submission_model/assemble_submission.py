@@ -13,10 +13,12 @@ from pathlib import Path
 
 import pandas as pd
 
+from scripts.data_paths import SUBMISSION_TEMPLATE_PATH
+
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
 PROJECT_ROOT = PACKAGE_ROOT.parent
-TEMPLATE = PROJECT_ROOT / "TRAIN_01_10" / "submission.csv"
+TEMPLATE = SUBMISSION_TEMPLATE_PATH
 KEYS = ["customer_id", "recommend_date"]
 
 
