@@ -1,0 +1,16 @@
+{
+  "protocol": "daily sample F1 -> customer mean -> macro customer mean",
+  "best": {
+    "decay_days": 60.0,
+    "cycle_weight": 0.0,
+    "trend_weight": 0.0,
+    "county_weight": 0.1,
+    "k": 8,
+    "cold_start_k": 5,
+    "cold_recent_weight": 0.3,
+    "low_activity_day_threshold": 8,
+    "personal_slots": 6,
+    "fallback_weight": 0.15,
+    "county_smoothing": 100.0
+  }
+}

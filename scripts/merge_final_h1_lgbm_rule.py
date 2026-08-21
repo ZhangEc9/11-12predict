@@ -1,7 +1,7 @@
 """Merge the frozen November model and selected December LGBM/rule candidate.
 
-Unlike the legacy merger, this preserves the December model's deliberate
-five-SKU output for customers with no order history.  Every other customer
+Unlike the legacy merger, this preserves the deliberate five-SKU output for
+customers with no order history in either month model.  Every other customer
 keeps eight SKU recommendations.  The official template keys remain the
 source of truth for final row ordering and coverage.
 """
@@ -48,7 +48,7 @@ def read_month(path: Path, month: str, label: str) -> pd.DataFrame:
     if not frame["recommend_date"].str.startswith(month, na=False).all():
         raise ValueError(f"{label} must contain only {month} keys")
     lengths = frame["recommendations"].str.split("|").map(len)
-    allowed = {8} if month == "202511" else {5, 8}
+    allowed = {5, 8}
     if not lengths.isin(allowed).all():
         invalid = int((~lengths.isin(allowed)).sum())
         raise ValueError(f"{label} has {invalid} rows with unsupported recommendation counts")
@@ -82,7 +82,7 @@ def main() -> int:
             month: {str(k): int(v) for k, v in frame["recommendation_count"].value_counts().sort_index().items()}
             for month, frame in counts.groupby(counts["recommend_date"].str[:6])
         },
-        "validation": "template key coverage, no duplicate keys, Nov=8 SKUs; Dec=5 or 8 SKUs by cold-start policy",
+        "validation": "template key coverage, no duplicate keys, 5 or 8 SKUs by each month model's cold-start policy",
     }
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

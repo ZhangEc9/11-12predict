@@ -1,0 +1,156 @@
+{
+  "protocol": "strict recent M->M+1 daily labels; Aug->Sep and Sep->Oct; sample F1 -> customer mean -> macro customer mean",
+  "data_boundary": "Jan-Oct orders only; this script never reads the fixed Nov-Dec answer",
+  "features": [
+    "personal_score",
+    "log_total_qty",
+    "age_days",
+    "pair_active_days",
+    "cycle_score",
+    "qty_28d",
+    "qty_56d",
+    "trend_ratio",
+    "county_popularity",
+    "global_popularity",
+    "recent_global_popularity",
+    "association_score",
+    "in_last_basket",
+    "target_dow",
+    "target_day",
+    "days_ahead",
+    "pair_qty_7d",
+    "pair_qty_90d",
+    "pair_return_share",
+    "customer_active_days",
+    "customer_distinct_skus",
+    "customer_qty_7d",
+    "customer_qty_28d",
+    "customer_qty_90d",
+    "sku_active_days",
+    "sku_qty_7d",
+    "sku_qty_28d",
+    "sku_qty_90d",
+    "pair_target_dow_share",
+    "customer_target_dow_share",
+    "weekly_7_alignment",
+    "weekly_14_alignment",
+    "interval_near_7d",
+    "interval_near_14d",
+    "is_weekend",
+    "is_mandatory",
+    "is_new",
+    "sku_growth_28",
+    "h1_rule_score"
+  ],
+  "rule_weights": [
+    0.9,
+    0.8,
+    0.7
+  ],
+  "validation": [
+    {
+      "cutoff": "2025-08-31",
+      "target_month": "2025-09",
+      "daily_samples": 110208,
+      "stores": 60488,
+      "candidate_recall": 0.7170689091319454,
+      "training_windows": "2025-06-30|2025-07-31",
+      "training_rows": 1363239,
+      "training_groups": 69033,
+      "rule_macro_f1": 0.29677916925343356,
+      "lgbm_macro_f1": 0.18690299476911534,
+      "blend_rule_weight_0.9": 0.3010011938298976,
+      "blend_rule_weight_0.8": 0.30771288215138365,
+      "blend_rule_weight_0.7": 0.3128752440019226
+    },
+    {
+      "cutoff": "2025-09-30",
+      "target_month": "2025-10",
+      "daily_samples": 64562,
+      "stores": 44117,
+      "candidate_recall": 0.6698330804248862,
+      "training_windows": "2025-06-30|2025-07-31|2025-08-31",
+      "training_rows": 2090757,
+      "training_groups": 104793,
+      "rule_macro_f1": 0.35496023889983447,
+      "lgbm_macro_f1": 0.24922102344368993,
+      "blend_rule_weight_0.9": 0.3578764654361037,
+      "blend_rule_weight_0.8": 0.3622808692362087,
+      "blend_rule_weight_0.7": 0.36440570651103943
+    }
+  ],
+  "equal_cutoff_means": {
+    "rule_macro_f1": 0.325869704076634,
+    "lgbm_macro_f1": 0.21806200910640264,
+    "blend_rule_weight_0.9": 0.32943882963300064,
+    "blend_rule_weight_0.8": 0.3349968756937962,
+    "blend_rule_weight_0.7": 0.338640475256481
+  },
+  "selected_by_validation": {
+    "column": "blend_rule_weight_0.7",
+    "rule_weight": 0.7
+  },
+  "final_training": [
+    {
+      "source_cutoff": "2025-06-30",
+      "label_month": "2025-07",
+      "sampled_groups": 37764,
+      "candidate_recall": 0.6832663272607471,
+      "age_months": 3,
+      "sample_weight": 0.22313016014842982
+    },
+    {
+      "source_cutoff": "2025-07-31",
+      "label_month": "2025-08",
+      "sampled_groups": 31269,
+      "candidate_recall": 0.6542393827205367,
+      "age_months": 2,
+      "sample_weight": 0.36787944117144233
+    },
+    {
+      "source_cutoff": "2025-08-31",
+      "label_month": "2025-09",
+      "sampled_groups": 35760,
+      "candidate_recall": 0.7176053800888675,
+      "age_months": 1,
+      "sample_weight": 0.6065306597126334
+    },
+    {
+      "source_cutoff": "2025-09-30",
+      "label_month": "2025-10",
+      "sampled_groups": 20646,
+      "candidate_recall": 0.6693104789421047,
+      "age_months": 0,
+      "sample_weight": 1.0
+    }
+  ],
+  "final_model": "outputs\\models\\lgbm_near_horizon_20251031.txt",
+  "outputs": [
+    {
+      "label": "pure_lgbm",
+      "output": "outputs\\submission_november_h1_near_lgbm_rule_heavy_pure_lgbm.csv",
+      "rows": 90262
+    },
+    {
+      "label": "pure_rule",
+      "output": "outputs\\submission_november_h1_near_lgbm_rule_heavy_pure_rule.csv",
+      "rows": 90262
+    },
+    {
+      "label": "rule_w0p9",
+      "output": "outputs\\submission_november_h1_near_lgbm_rule_heavy_rule_w0p9.csv",
+      "rows": 90262
+    },
+    {
+      "label": "rule_w0p8",
+      "output": "outputs\\submission_november_h1_near_lgbm_rule_heavy_rule_w0p8.csv",
+      "rows": 90262
+    },
+    {
+      "label": "rule_w0p7",
+      "output": "outputs\\submission_november_h1_near_lgbm_rule_heavy_rule_w0p7.csv",
+      "rows": 90262
+    }
+  ],
+  "note": "November promotion flags are present only during final November inference; historic ordinary-month validation cannot estimate a Double-11 effect without prior-year November data."
+}

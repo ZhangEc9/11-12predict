@@ -1,0 +1,27 @@
+{
+  "name": "december_far_time_decay_rule",
+  "forecast_month": "2025-12",
+  "role": "far-horizon rule component for rank blending",
+  "rule_rank_weight": 0.4,
+  "lightgbm_rank_weight": 0.6,
+  "top_k": 8,
+  "cold_start_k": 5,
+  "implementation": [
+    "scripts/time_decay_model.py",
+    "scripts/run_strict_lgbm_rule_blend.py"
+  ],
+  "score": "normalize(log1p(total_qty) * exp(-age_days / decay_days)) + cycle_weight * cycle_signal + trend_weight * trend_signal + county_weight * normalize(log1p(county_qty))",
+  "parameters": {
+    "decay_days": 60.0,
+    "cycle_weight": 0.0,
+    "trend_weight": 0.0,
+    "county_weight": 0.1,
+    "cold_recent_weight": 0.3,
+    "low_activity_day_threshold": 8,
+    "personal_slots": 6,
+    "fallback_weight": 0.15,
+    "county_smoothing": 100.0
+  },
+  "cold_start_fallback": "county/global popularity with recent-global mix and county reliability smoothing",
+  "selection_evidence": "Sep and Oct equal-cutoff macro F1: 0.323125 vs pure LightGBM 0.320628 (+0.002497)."
+}

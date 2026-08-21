@@ -1,0 +1,32 @@
+{
+  "name": "november_near_candidate_rule",
+  "forecast_month": "2025-11",
+  "role": "near-horizon rule component for rank blending",
+  "rule_rank_weight": 0.7,
+  "lightgbm_rank_weight": 0.3,
+  "top_k": 8,
+  "cold_start_k": 5,
+  "implementation": "scripts/run_lgbm_near_horizon.py",
+  "rule_mode": "candidate_rule",
+  "personal_rule": {
+    "repeat": "normalize(total_qty * exp(-age_days / 30))",
+    "repeat_weight": 0.88,
+    "cycle": "exp(-abs(age_days - median_interval_days) / max(median_interval_days, 7))",
+    "cycle_weight": 0.16,
+    "return_penalty": "return_qty / max(total_qty + return_qty, 1)",
+    "return_penalty_weight": -0.12
+  },
+  "history_fallback": {
+    "global_popularity_weight": 0.1,
+    "county_popularity_weight": 0.08,
+    "mandatory_weight": 0.04,
+    "new_sku_weight": 0.01
+  },
+  "cold_start_fallback": "0.5 * county_popularity + 0.5 * recent_global_popularity",
+  "november_layer": {
+    "sku_growth_28_weight": 0.06,
+    "mandatory_weight": 0.02,
+    "extra_sku_growth_28_weight_through_november_15": 0.04
+  },
+  "selection_evidence": "Aug->Sep and Sep->Oct equal-cutoff macro F1: 0.338640 for this 0.7 rule-weight blend."
+}

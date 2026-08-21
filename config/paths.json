@@ -1,0 +1,9 @@
+{
+  "train_dir": "TRAIN_01_10",
+  "train_orders": "TRAIN_01_10/orders.csv",
+  "submission_template": "TRAIN_01_10/submission.csv",
+  "holdout_orders": "SEALED_HOLDOUT_11_12/orders.csv",
+  "scorer": "submission_scorer.exe",
+  "output_dir": "outputs",
+  "report_dir": "reports"
+}

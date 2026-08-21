@@ -1,0 +1,83 @@
+{
+  "status": "experimental; not promoted by the strict two-window rule",
+  "validation_report": "outputs\\strict_lgbm_rule_rank_blend.json",
+  "strict_validation_decision": "No rank-score blend beat pure LightGBM on both strict windows; no December blend submission was created.",
+  "forecast_cutoff": "2025-10-31",
+  "forecast_month": "2025-12",
+  "rule_params": {
+    "decay_days": 60.0,
+    "cycle_weight": 0.0,
+    "trend_weight": 0.0,
+    "county_weight": 0.1,
+    "k": 8,
+    "cold_start_k": 5,
+    "cold_recent_weight": 0.3,
+    "low_activity_day_threshold": 8,
+    "personal_slots": 6,
+    "fallback_weight": 0.15,
+    "county_smoothing": 100.0
+  },
+  "lightgbm": {
+    "n_estimators": 350,
+    "num_leaves": 31,
+    "min_child_samples": 40,
+    "threads": -1,
+    "seed": 2025
+  },
+  "recency_half_life_months": 2.0,
+  "training": [
+    {
+      "source_cutoff": "2025-04-30",
+      "label_month": "2025-06",
+      "sampled_groups": 26766,
+      "candidate_recall": 0.5514625277399,
+      "age_months": 4,
+      "sample_weight": 0.1353352832366127
+    },
+    {
+      "source_cutoff": "2025-05-31",
+      "label_month": "2025-07",
+      "sampled_groups": 36195,
+      "candidate_recall": 0.579524454213661,
+      "age_months": 3,
+      "sample_weight": 0.22313016014842982
+    },
+    {
+      "source_cutoff": "2025-06-30",
+      "label_month": "2025-08",
+      "sampled_groups": 30174,
+      "candidate_recall": 0.5907252306749676,
+      "age_months": 2,
+      "sample_weight": 0.36787944117144233
+    },
+    {
+      "source_cutoff": "2025-07-31",
+      "label_month": "2025-09",
+      "sampled_groups": 35472,
+      "candidate_recall": 0.6844001441095232,
+      "age_months": 1,
+      "sample_weight": 0.6065306597126334
+    },
+    {
+      "source_cutoff": "2025-08-31",
+      "label_month": "2025-10",
+      "sampled_groups": 20527,
+      "candidate_recall": 0.648405378375375,
+      "age_months": 0,
+      "sample_weight": 1.0
+    }
+  ],
+  "outputs": [
+    {
+      "rule_weight": 0.4,
+      "output": "outputs\\submission_december_lgbm_rule_rank_experimental_w0p4.csv",
+      "rows": 71975
+    },
+    {
+      "rule_weight": 0.5,
+      "output": "outputs\\submission_december_lgbm_rule_rank_experimental_w0p5.csv",
+      "rows": 71975
+    }
+  ],
+  "warning": "These files bypass the two-window promotion gate at the user's explicit request; compare them separately and do not replace the frozen main candidate without review."
+}

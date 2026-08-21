@@ -1,0 +1,103 @@
+{
+  "protocol": "strict historical M->M+2 labels; 2025-07-31->2025-09 and 2025-08-31->2025-10 only; sample F1 -> customer mean -> macro customer mean",
+  "data_boundary": "Jan-Oct orders only; no embedded Nov-Dec answer is read",
+  "rule_params": {
+    "decay_days": 60.0,
+    "cycle_weight": 0.0,
+    "trend_weight": 0.0,
+    "county_weight": 0.1,
+    "k": 8,
+    "cold_start_k": 5,
+    "cold_recent_weight": 0.3,
+    "low_activity_day_threshold": 8,
+    "personal_slots": 6,
+    "fallback_weight": 0.15,
+    "county_smoothing": 100.0
+  },
+  "lightgbm": {
+    "n_estimators": 350,
+    "num_leaves": 31,
+    "min_child_samples": 40,
+    "threads": -1,
+    "seed": 2025
+  },
+  "recency_half_life_months": 2.0,
+  "validation": [
+    {
+      "cutoff": "2025-07-31",
+      "target_month": "2025-09",
+      "daily_samples": 110208,
+      "stores": 60488,
+      "training_windows": "2025-04-30|2025-05-31",
+      "training_rows": 1153419,
+      "training_groups": 62961,
+      "candidate_recall": 0.6843086286497765,
+      "rule_macro_f1": 0.27906196925896054,
+      "lgbm_macro_f1": 0.301299464402714,
+      "baseline_source": "frozen report: lgbm_rolling_recency_v1.json",
+      "blend_rule_weight_0.1": 0.301097185519946,
+      "blend_rule_weight_0.2": 0.3007965274019425,
+      "blend_rule_weight_0.3": 0.30009523989421943,
+      "blend_rule_weight_0.4": 0.2996152237926077,
+      "blend_rule_weight_0.5": 0.2953820309790149
+    },
+    {
+      "cutoff": "2025-08-31",
+      "target_month": "2025-10",
+      "daily_samples": 64562,
+      "stores": 44117,
+      "training_windows": "2025-04-30|2025-05-31|2025-06-30",
+      "training_rows": 1734147,
+      "training_groups": 93135,
+      "candidate_recall": 0.6488105521185946,
+      "rule_macro_f1": 0.3359874465108918,
+      "lgbm_macro_f1": 0.3399569756254109,
+      "baseline_source": "frozen report: lgbm_rolling_recency_v1.json",
+      "blend_rule_weight_0.1": 0.3408998309923494,
+      "blend_rule_weight_0.2": 0.34314383313008323,
+      "blend_rule_weight_0.3": 0.3448080955332695,
+      "blend_rule_weight_0.4": 0.34663447076428205,
+      "blend_rule_weight_0.5": 0.34703267848540775
+    }
+  ],
+  "promotion": [
+    {
+      "rule_weight": 0.1,
+      "column": "blend_rule_weight_0.1",
+      "beats_lgbm_on_both_windows": false,
+      "equal_cutoff_macro_f1": 0.32099850825614773,
+      "minimum_window_delta": -0.00020227888276797001
+    },
+    {
+      "rule_weight": 0.2,
+      "column": "blend_rule_weight_0.2",
+      "beats_lgbm_on_both_windows": false,
+      "equal_cutoff_macro_f1": 0.3219701802660129,
+      "minimum_window_delta": -0.0005029370007714751
+    },
+    {
+      "rule_weight": 0.3,
+      "column": "blend_rule_weight_0.3",
+      "beats_lgbm_on_both_windows": false,
+      "equal_cutoff_macro_f1": 0.32245166771374445,
+      "minimum_window_delta": -0.0012042245084945558
+    },
+    {
+      "rule_weight": 0.4,
+      "column": "blend_rule_weight_0.4",
+      "beats_lgbm_on_both_windows": false,
+      "equal_cutoff_macro_f1": 0.32312484727844487,
+      "minimum_window_delta": -0.0016842406101063023
+    },
+    {
+      "rule_weight": 0.5,
+      "column": "blend_rule_weight_0.5",
+      "beats_lgbm_on_both_windows": false,
+      "equal_cutoff_macro_f1": 0.3212073547322113,
+      "minimum_window_delta": -0.005917433423699103
+    }
+  ],
+  "selected_blend": null,
+  "validation_csv": "outputs\\strict_lgbm_rule_rank_blend.csv",
+  "decision": "No rank-score blend beat pure LightGBM on both strict windows; no December blend submission was created."
+}
